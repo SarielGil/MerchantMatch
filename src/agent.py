@@ -1,94 +1,88 @@
 import json
 import os
-from openai import OpenAI
 from typing import List, Dict
+import pandas as pd
+from src.matcher import MerchantMatcher
+from src.cleaner import normalize_text, normalize_phone
+import google.generativeai as genai
 
-# Initial imports for when these are implemented
-# from src.matcher import find_candidates_by_name, find_candidate_by_phone
+from src import config
 
 class SupplierResolutionAgent:
     def __init__(self, db_dataframe, api_key=None):
-        self.client = OpenAI(api_key=api_key or os.getenv("OPENAI_API_KEY"))
-        self.db = db_dataframe
-    
-    def _search_tool(self, query: str) -> str:
-        """
-        Simulates a search in the database using the logic we wrote before.
-        Returns a JSON string of top 3 candidates.
-        """
-        # This is where we would connect our TF-IDF or Fuzzy Search logic
-        # For now, it's a simple exact/substring match simulation
+        genai.configure(api_key=api_key or os.getenv("GOOGLE_API_KEY"))
         
-        results = []
-        for _, row in self.db.iterrows():
-            if query.lower() in row['name'].lower() or row['name'].lower() in query.lower():
-                results.append(row.to_dict())
-        
-        return json.dumps(results[:3]) if results else "No direct matches found."
-
-    def resolve(self, dirty_record: Dict) -> Dict:
-        """
-        The main Agent Loop.
-        1. Analyzes the input.
-        2. Decides to search.
-        3. Decides if a match is found based on reasoning.
-        """
-        
-        # System prompt for the ReAct agent
         system_prompt = """
         You are an expert Data Steward. Your goal is to decide if a 'Dirty Supplier Record' matches any 'Existing Supplier' in our master database.
         
-        You have access to a database search. 
-        1. Look at the dirty record.
-        2. Search for candidates in the DB using the name or phone.
-        3. Compare the results. Look for semantic matches (e.g., 'IAI' = 'Israel Aerospace'), typos, or address matches.
-        4. Output a JSON with: 
-           - 'decision': 'MATCH' or 'NEW' or 'UNCERTAIN'
-           - 'matched_id': ID of the match (if found)
-           - 'reasoning': A short explanation of why.
+        Compare the results carefully. Look for semantic matches, abbreviations, typos, or address matches.
+        
+        Output a JSON with: 
+           - 'decision': 'MATCH', 'NEW', or 'UNCERTAIN'
+           - 'matched_id': The ID of the matching record (if 'MATCH').
+           - 'confidence': 0-100 score of how sure you are.
+           - 'reasoning': A short explanation of your logic.
         """
+        
+        self.client = genai.GenerativeModel(
+            model_name="gemini-2.5-flash",
+            system_instruction=system_prompt
+        )
+        self.matcher = MerchantMatcher(db_dataframe)
+        self.db = db_dataframe
+    
+    def resolve(self, dirty_record: Dict) -> Dict:
+        """
+        The main Agent Loop for the regular agent.
+        1. Normalizes input.
+        2. Searches for candidates using TF-IDF.
+        3. LLM reasoning over the candidates via Gemini.
+        """
+        raw_name = dirty_record.get('raw_name', '')
+        raw_phone = dirty_record.get('raw_phone', '')
+        
+        # 1. Search for candidates
+        candidates = self.matcher.find_candidates(normalize_text(raw_name), top_n=config.TOP_N_CANDIDATES)
+        
+        # EARLY EXIT: If we find a 100% match, don't call the LLM
+        if not candidates.empty:
+            top_candidate = candidates.iloc[0]
+            if top_candidate['score'] >= config.PERFECT_MATCH_THRESHOLD:
+                return {
+                    "decision": "MATCH",
+                    "matched_id": top_candidate['id'],
+                    "confidence": 100,
+                    "reasoning": f"Early Exit: Exact 100% name match found for '{top_candidate['name']}'."
+                }
+        
+        # 2. Prepare the context for the LLM
+        candidates_str = ""
+        if not candidates.empty:
+            for i, (_, row) in enumerate(candidates.iterrows(), 1):
+                name = row.get('name', 'N/A')
+                phone = row.get('phone', 'N/A')
+                addr = row.get('address', 'N/A')
+                cid = row.get('id', 'N/A')
+                score = row.get('score', 0.0)
+                candidates_str += f"{i}. [ID: {cid}] Name: {name}, Phone: {phone}, Address: {addr}, Similarity Score: {score:.2f}\n"
+        else:
+            candidates_str = "No candidates found."
 
         user_message = f"""
-        Dirty Record: {json.dumps(dirty_record)}
+        DIRTY RECORD:
+        Name: {raw_name}
+        Phone: {raw_phone}
         
-        Step 1: I will perform a search for you based on the name '{dirty_record.get('raw_name')}'.
-        Search Results: {self._search_tool(dirty_record.get('raw_name', ''))}
+        CANDIDATES FROM MASTER DATABASE:
+        {candidates_str}
         
-        Step 2: Based on the record and the search results, what is your conclusion?
+        Which candidate is the best match?
         """
 
-        # Call to LLM
-        response = self.client.chat.completions.create(
-            model="gpt-4o",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_message}
-            ],
-            response_format={"type": "json_object"}
+        # 3. Call to Gemini LLM
+        response = self.client.generate_content(
+            user_message,
+            generation_config={"response_mime_type": "application/json"}
         )
 
-        content = response.choices[0].message.content
-        return json.loads(content)
-
-# --- Example Usage ---
-if __name__ == "__main__":
-    import pandas as pd
-    # Sample database
-    df_db = pd.DataFrame([
-        {'id': 101, 'name': 'Israel Aerospace Industries', 'address': 'Lod', 'phone': '972-3-935'},
-        {'id': 102, 'name': 'Google LLC', 'address': 'Tel Aviv', 'phone': '03-763'}
-    ])
-    
-    # Initialize agent
-    agent = SupplierResolutionAgent(df_db)
-    
-    # Test case: Hebrew name and abbreviation
-    dirty_record = {'raw_name': 'התעשייה האווירית (IAI)', 'raw_phone': '03935...'}
-    
-    print("Agent is thinking...")
-    # Note: Requires OPENAI_API_KEY environment variable to actually run
-    try:
-        result = agent.resolve(dirty_record)
-        print(json.dumps(result, indent=2, ensure_ascii=False))
-    except Exception as e:
-        print(f"Error (likely missing API KEY): {e}")
+        return json.loads(response.text)

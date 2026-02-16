@@ -1,3 +1,4 @@
+google-generativeai
 openai
 pandas
 numpy
@@ -5,3 +6,7 @@ python-dotenv
 scikit-learn
 fuzzywuzzy
 python-Levenshtein
+matplotlib
+seaborn
+pytest
+jupyter
